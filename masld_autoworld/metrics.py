@@ -122,20 +122,30 @@ def prepare_eval_cache(batch: PatientBatch) -> PreparedEvalCache:
 
     fu = batch.fu_days
     dth = batch.death_days
-    has_dth5 = np.isfinite(dth) & (dth <= 5.0 * 365.25)
-    cens_all = (~has_dth5) & (fu < 5.0 * 365.25)
-    t_all = np.minimum(np.where(has_dth5, dth, fu), 5.2 * 365.25)
-    km_all = KaplanMeierFitter()
-    km_all.fit(durations=t_all, event_observed=cens_all.astype(int))
-    s_i, s_v = km_all.survival_function_.index.values, np.clip(km_all.survival_function_["KM_estimate"].values, 0.03, 1.0)
-    g5 = float(s_v[np.clip(np.searchsorted(s_i, 5.0 * 365.25, side="right") - 1, 0, len(s_v) - 1)])
-    gt = s_v[np.clip(np.searchsorted(s_i, np.maximum(t_all - 1e-3, 0.0), side="right") - 1, 0, len(s_v) - 1)]
+    tau5 = 5.0 * 365.25
+    ev_times = np.column_stack([
+        np.where(batch.at_risk[ep] & (batch.status[ep] == 1), batch.t_days[ep], np.inf)
+        for ep in CORE_ENDPOINTS
+    ])
+    t_2nd = np.sort(ev_times, axis=1)[:, 1]
+    has_2nd = np.isfinite(t_2nd)
+    has_dth = np.isfinite(dth) & (dth <= fu)
+    t_co = np.where(has_2nd, t_2nd, np.where(has_dth, dth, fu))
+    st_co = np.where(has_2nd, 1, np.where(has_dth, 2, 0))
+    cens_co = (st_co == 0) & (t_co < tau5)
 
-    n_inc_obs = np.zeros(batch.n, dtype=int)
-    for ep in CORE_ENDPOINTS:
-        n_inc_obs += (batch.at_risk[ep] & (batch.status[ep] == 1) & (batch.t_days[ep] <= 5.0 * 365.25)).astype(int)
-    y_ge2 = (n_inc_obs >= 2).astype(float)
-    w_ge2 = np.where(y_ge2 > 0.5, 1.0 / gt, np.where(has_dth5, 1.0 / gt, np.where(fu >= 5.0 * 365.25, 1.0 / g5, 0.0)))
+    km_co = KaplanMeierFitter()
+    km_co.fit(durations=np.minimum(t_co, 5.2 * 365.25), event_observed=cens_co.astype(int))
+    s_i = km_co.survival_function_.index.values
+    s_v = np.clip(km_co.survival_function_["KM_estimate"].values, 0.03, 1.0)
+    g5 = float(s_v[np.clip(np.searchsorted(s_i, tau5, side="right") - 1, 0, len(s_v) - 1)])
+    gt = s_v[np.clip(np.searchsorted(s_i, np.maximum(t_co - 1e-3, 0.0), side="right") - 1, 0, len(s_v) - 1)]
+
+    ev5 = (t_co <= tau5) & (st_co == 1)
+    comp5 = (t_co <= tau5) & (st_co == 2)
+    surv5 = (~ev5) & (~comp5) & (t_co >= tau5)
+    y_ge2 = ev5.astype(float)
+    w_ge2 = np.where(ev5 | comp5, 1.0 / gt, np.where(surv5, 1.0 / g5, 0.0))
 
     return PreparedEvalCache(
         n=batch.n,
