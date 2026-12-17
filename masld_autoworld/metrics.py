@@ -64,6 +64,48 @@ def fast_harrell_c(times: np.ndarray, events: np.ndarray, scores: np.ndarray) ->
         i = j
     return num / den if den > 0 else 0.5
 
+@numba.njit(parallel=True)
+def fast_particle_energy_score(z_part: np.ndarray, al_part: np.ndarray, yo_z: np.ndarray) -> float:
+    n_obs = z_part.shape[0]
+    m_tot = z_part.shape[1]
+    d_dim = z_part.shape[2]
+    es_out = np.zeros(n_obs, dtype=np.float64)
+    valid = np.zeros(n_obs, dtype=np.int8)
+    for i in numba.prange(n_obs):
+        m_al = 0
+        term1_sum = 0.0
+        for m in range(m_tot):
+            if al_part[i, m]:
+                m_al += 1
+                s2 = 0.0
+                for d in range(d_dim):
+                    df = float(z_part[i, m, d]) - float(yo_z[i, d])
+                    s2 += df * df
+                term1_sum += np.sqrt(s2)
+        if m_al == 0:
+            continue
+        valid[i] = 1
+        pair_sum = 0.0
+        for m1 in range(m_tot):
+            if not al_part[i, m1]:
+                continue
+            for m2 in range(m1 + 1, m_tot):
+                if not al_part[i, m2]:
+                    continue
+                s2 = 0.0
+                for d in range(d_dim):
+                    df = float(z_part[i, m1, d]) - float(z_part[i, m2, d])
+                    s2 += df * df
+                pair_sum += np.sqrt(s2)
+        es_out[i] = (term1_sum / float(m_al)) - (pair_sum / float(m_al * m_al))
+    tot = 0.0
+    cnt = 0
+    for i in range(n_obs):
+        if valid[i] == 1:
+            tot += es_out[i]
+            cnt += 1
+    return tot / float(cnt) if cnt > 0 else 1.5
+
 @dataclass
 class PreparedEvalCache:
     n: int
@@ -339,12 +381,17 @@ def evaluate_rollout_comprehensive(
             joint_ok = alive_yr & np.all(np.isfinite(yo), axis=1)
             if int(np.sum(joint_ok)) >= 50:
                 yo_z = (yo[joint_ok] - preproc.bio_mean[None, :]) / preproc.bio_sd[None, :]
-                mu_jz = (bm[joint_ok, t_idx, :] - preproc.bio_mean[None, :]) / preproc.bio_sd[None, :]
-                sd_jz = bsd[joint_ok, t_idx, :] / preproc.bio_sd[None, :]
-                diff_sq = np.sum((mu_jz - yo_z) ** 2 + sd_jz ** 2, axis=1)
-                spread_sq = np.sum(2.0 * (sd_jz ** 2), axis=1)
-                es = np.sqrt(np.maximum(diff_sq, 1e-6)) - 0.5 * np.sqrt(np.maximum(spread_sq, 1e-6))
-                energy_list.append(float(np.mean(es)))
+                zp = rollout_out.get("bio_z_particles")
+                ap = rollout_out.get("bio_alive_particles")
+                if zp is not None and ap is not None:
+                    energy_list.append(float(fast_particle_energy_score(zp[joint_ok, t_idx], ap[joint_ok, t_idx], yo_z)))
+                else:
+                    mu_jz = (bm[joint_ok, t_idx, :] - preproc.bio_mean[None, :]) / preproc.bio_sd[None, :]
+                    sd_jz = bsd[joint_ok, t_idx, :] / preproc.bio_sd[None, :]
+                    diff_sq = np.sum((mu_jz - yo_z) ** 2 + sd_jz ** 2, axis=1)
+                    spread_sq = np.sum(2.0 * (sd_jz ** 2), axis=1)
+                    es = np.sqrt(np.maximum(diff_sq, 1e-6)) - 0.5 * np.sqrt(np.maximum(spread_sq, 1e-6))
+                    energy_list.append(float(np.mean(es)))
 
         L_bio = float(np.mean(z_crps_all)) if z_crps_all else 0.50
         mean_cov95 = float(np.mean(cov95_all)) if cov95_all else np.nan

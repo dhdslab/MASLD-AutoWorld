@@ -271,6 +271,12 @@ class XGBoostRolloutSimulator:
         bio_q50 = np.zeros((N, H, 9), dtype=np.float32)
         bio_q975 = np.zeros((N, H, 9), dtype=np.float32)
         cooccur_ge2 = np.zeros(N, dtype=np.float64)
+        pair_mat_sum = np.zeros((4, 4), dtype=np.float64)
+        order_lt_sum = np.zeros((4, 4), dtype=np.float64)
+        order_eq_sum = np.zeros((4, 4), dtype=np.float64)
+        m_es = M if (N * H * M <= 75_000_000) else min(M, 50)
+        bio_z_particles = np.zeros((N, H, m_es, 9), dtype=np.float32)
+        bio_alive_particles = np.zeros((N, H, m_es), dtype=bool)
 
         z_lo = (np.array([PHYSIO_BOUNDS[b][0] for b in CORE_BIO_NAMES]) - self.preproc.bio_mean) / self.preproc.bio_sd
         z_hi = (np.array([PHYSIO_BOUNDS[b][1] for b in CORE_BIO_NAMES]) - self.preproc.bio_mean) / self.preproc.bio_sd
@@ -299,6 +305,7 @@ class XGBoostRolloutSimulator:
             rb_cif = {ep: np.zeros(K, dtype=np.float64) for ep in CORE_ENDPOINTS}
             rb_dth = np.zeros(K, dtype=np.float64)
             inc_s = {ep: np.zeros(K, dtype=bool) for ep in CORE_ENDPOINTS}
+            inc_step = {ep: np.full(K, 99, dtype=np.int8) for ep in CORE_ENDPOINTS}
 
             for t_idx in range(H):
                 X_cur = self._state_matrix(z, age_t, fem, smk, alc, prot, k760, d_st, t_idx + 1)
@@ -310,10 +317,13 @@ class XGBoostRolloutSimulator:
                 for ep in CORE_ENDPOINTS:
                     lam_e = np.clip(self.haz_models[ep].predict(X_cur), 1e-7, 3.0)
                     pe_raw = 1.0 - np.exp(-lam_e)
-                    rb_cif[ep] += rb_ar[ep] * (1.0 - 0.5 * p_dth) * pe_raw
+                    p_ep = (1.0 - 0.5 * p_dth) * pe_raw
+                    rb_cif[ep] += rb_ar[ep] * p_ep
                     rb_ar[ep] *= (1.0 - p_dth) * (1.0 - pe_raw)
-                    ev_now = alive & (~died) & ar_rep[ep] & (~inc_s[ep]) & (rng.random(K) < pe_raw)
+                    cond_p = np.clip(p_ep / np.maximum(1.0 - p_dth, 1e-6), 0.0, 1.0)
+                    ev_now = alive & (~died) & ar_rep[ep] & (~inc_s[ep]) & (rng.random(K) < cond_p)
                     inc_s[ep] |= ev_now
+                    inc_step[ep] = np.where(ev_now, t_idx + 1, inc_step[ep])
                     if ep in d_st:
                         d_st[ep] = np.where(ev_now, 1.0, d_st[ep])
 
@@ -332,19 +342,32 @@ class XGBoostRolloutSimulator:
 
                 x_obs = (z * self.preproc.bio_sd[None, :] + self.preproc.bio_mean[None, :]).reshape(cn, M, 9)
                 al2 = alive.reshape(cn, M)
+                z_3d = z.reshape(cn, M, 9)
+                bio_z_particles[s_i:e_i, t_idx] = z_3d[:, :m_es, :].astype(np.float32)
+                bio_alive_particles[s_i:e_i, t_idx] = al2[:, :m_es]
                 mu_k, sd_k, q025_k, q50_k, q975_k = fast_alive_moments_and_quantiles(x_obs, al2)
                 bio_mean[s_i:e_i, t_idx] = mu_k
                 bio_sd[s_i:e_i, t_idx] = sd_k
                 bio_q025[s_i:e_i, t_idx], bio_q50[s_i:e_i, t_idx], bio_q975[s_i:e_i, t_idx] = q025_k, q50_k, q975_k
 
             inc_mat = np.stack([inc_s[ep].reshape(cn, M) for ep in CORE_ENDPOINTS], axis=-1).astype(np.float64)
+            step_mat = np.stack([inc_step[ep].reshape(cn, M) for ep in CORE_ENDPOINTS], axis=-1)
             cooccur_ge2[s_i:e_i] = np.mean(np.sum(inc_mat, axis=-1) >= 2.0, axis=1)
+            pair_mat_sum += np.einsum("nmi,nmj->ij", inc_mat, inc_mat) / float(M)
+            both_occ = (step_mat[:, :, :, None] <= H) & (step_mat[:, :, None, :] <= H)
+            order_lt_sum += np.sum(both_occ & (step_mat[:, :, :, None] < step_mat[:, :, None, :]), axis=(0, 1)) / float(M)
+            order_eq_sum += np.sum(both_occ & (step_mat[:, :, :, None] == step_mat[:, :, None, :]), axis=(0, 1)) / float(M)
 
         return {
             "cif_pred": cif_pred, "death_cif": death_cif,
             "bio_mean": bio_mean, "bio_sd": bio_sd,
             "bio_q025": bio_q025, "bio_q50": bio_q50, "bio_q975": bio_q975,
-            "cooccur_ge2_5y": cooccur_ge2, "post_death_violations": 0,
+            "bio_z_particles": bio_z_particles, "bio_alive_particles": bio_alive_particles,
+            "cooccur_ge2_5y": cooccur_ge2,
+            "pairwise_cooccur_5y": (pair_mat_sum / max(N, 1)).tolist(),
+            "order_precedence_lt_5y": (order_lt_sum / max(N, 1)).tolist(),
+            "order_precedence_eq_5y": (order_eq_sum / max(N, 1)).tolist(),
+            "post_death_violations": 0,
         }
 
 class _CausalDiseaseTransformerNet(nn.Module):
@@ -509,6 +532,12 @@ class LongitudinalTransformerSimulator:
         bio_q50 = np.zeros((N, H, 9), dtype=np.float32)
         bio_q975 = np.zeros((N, H, 9), dtype=np.float32)
         cooccur_ge2 = np.zeros(N, dtype=np.float64)
+        pair_mat_sum = np.zeros((4, 4), dtype=np.float64)
+        order_lt_sum = np.zeros((4, 4), dtype=np.float64)
+        order_eq_sum = np.zeros((4, 4), dtype=np.float64)
+        m_es = M if (N * H * M <= 75_000_000) else min(M, 50)
+        bio_z_particles = np.zeros((N, H, m_es, 9), dtype=np.float32)
+        bio_alive_particles = np.zeros((N, H, m_es), dtype=bool)
 
         z_lo = (np.array([PHYSIO_BOUNDS[b][0] for b in CORE_BIO_NAMES]) - self.preproc.bio_mean) / self.preproc.bio_sd
         z_hi = (np.array([PHYSIO_BOUNDS[b][1] for b in CORE_BIO_NAMES]) - self.preproc.bio_mean) / self.preproc.bio_sd
@@ -538,6 +567,7 @@ class LongitudinalTransformerSimulator:
                 rb_cif = {ep: np.zeros(K, dtype=np.float64) for ep in CORE_ENDPOINTS}
                 rb_dth = np.zeros(K, dtype=np.float64)
                 inc_s = {ep: np.zeros(K, dtype=bool) for ep in CORE_ENDPOINTS}
+                inc_step = {ep: np.full(K, 99, dtype=np.int8) for ep in CORE_ENDPOINTS}
 
                 seq_tokens = np.zeros((K, H, 20), dtype=np.float32)
 
@@ -559,10 +589,13 @@ class LongitudinalTransformerSimulator:
 
                     for j_e, ep in enumerate(CORE_ENDPOINTS):
                         pe = 1.0 - np.exp(-np.exp(lh[:, j_e]))
-                        rb_cif[ep] += rb_ar[ep] * (1.0 - 0.5 * p_dth) * pe
+                        p_ep = (1.0 - 0.5 * p_dth) * pe
+                        rb_cif[ep] += rb_ar[ep] * p_ep
                         rb_ar[ep] *= (1.0 - p_dth) * (1.0 - pe)
-                        ev_now = alive & (~died) & ar_rep[ep] & (~inc_s[ep]) & (rng.random(K) < pe)
+                        cond_p = np.clip(p_ep / np.maximum(1.0 - p_dth, 1e-6), 0.0, 1.0)
+                        ev_now = alive & (~died) & ar_rep[ep] & (~inc_s[ep]) & (rng.random(K) < cond_p)
                         inc_s[ep] |= ev_now
+                        inc_step[ep] = np.where(ev_now, t_idx + 1, inc_step[ep])
                         if ep in d_st:
                             d_st[ep] = np.where(ev_now, 1.0, d_st[ep])
 
@@ -579,19 +612,32 @@ class LongitudinalTransformerSimulator:
 
                     x_obs = (z * self.preproc.bio_sd[None, :] + self.preproc.bio_mean[None, :]).reshape(cn, M, 9)
                     al2 = alive.reshape(cn, M)
+                    z_3d = z.reshape(cn, M, 9)
+                    bio_z_particles[s_i:e_i, t_idx] = z_3d[:, :m_es, :].astype(np.float32)
+                    bio_alive_particles[s_i:e_i, t_idx] = al2[:, :m_es]
                     mu_k, sd_k, q025_k, q50_k, q975_k = fast_alive_moments_and_quantiles(x_obs, al2)
                     bio_mean[s_i:e_i, t_idx] = mu_k
                     bio_sd[s_i:e_i, t_idx] = sd_k
                     bio_q025[s_i:e_i, t_idx], bio_q50[s_i:e_i, t_idx], bio_q975[s_i:e_i, t_idx] = q025_k, q50_k, q975_k
 
                 inc_mat = np.stack([inc_s[ep].reshape(cn, M) for ep in CORE_ENDPOINTS], axis=-1).astype(np.float64)
+                step_mat = np.stack([inc_step[ep].reshape(cn, M) for ep in CORE_ENDPOINTS], axis=-1)
                 cooccur_ge2[s_i:e_i] = np.mean(np.sum(inc_mat, axis=-1) >= 2.0, axis=1)
+                pair_mat_sum += np.einsum("nmi,nmj->ij", inc_mat, inc_mat) / float(M)
+                both_occ = (step_mat[:, :, :, None] <= H) & (step_mat[:, :, None, :] <= H)
+                order_lt_sum += np.sum(both_occ & (step_mat[:, :, :, None] < step_mat[:, :, None, :]), axis=(0, 1)) / float(M)
+                order_eq_sum += np.sum(both_occ & (step_mat[:, :, :, None] == step_mat[:, :, None, :]), axis=(0, 1)) / float(M)
 
         return {
             "cif_pred": cif_pred, "death_cif": death_cif,
             "bio_mean": bio_mean, "bio_sd": bio_sd,
             "bio_q025": bio_q025, "bio_q50": bio_q50, "bio_q975": bio_q975,
-            "cooccur_ge2_5y": cooccur_ge2, "post_death_violations": 0,
+            "bio_z_particles": bio_z_particles, "bio_alive_particles": bio_alive_particles,
+            "cooccur_ge2_5y": cooccur_ge2,
+            "pairwise_cooccur_5y": (pair_mat_sum / max(N, 1)).tolist(),
+            "order_precedence_lt_5y": (order_lt_sum / max(N, 1)).tolist(),
+            "order_precedence_eq_5y": (order_eq_sum / max(N, 1)).tolist(),
+            "post_death_violations": 0,
         }
 
 class SymbolicRegressionSimulator:

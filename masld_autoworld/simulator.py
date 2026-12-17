@@ -1133,7 +1133,12 @@ class DiseaseSimulator:
         bio_q975 = np.zeros((N, H, 9), dtype=np.float32)
         cooccur_ge2 = np.zeros(N, dtype=np.float64)
         pair_mat_sum = np.zeros((4, 4), dtype=np.float64)
+        order_lt_sum = np.zeros((4, 4), dtype=np.float64)
+        order_eq_sum = np.zeros((4, 4), dtype=np.float64)
         post_death_violations = 0
+        m_es = M if (N * H * M <= 75_000_000) else min(M, 50)
+        bio_z_particles = np.zeros((N, H, m_es, 9), dtype=np.float32) if compute_bio_summaries else None
+        bio_alive_particles = np.zeros((N, H, m_es), dtype=bool) if compute_bio_summaries else None
 
         chunk_n = max(1000, min(N, 450_000 // max(M, 1)))
         z_lo = (np.array([PHYSIO_BOUNDS[b][0] for b in CORE_BIO_NAMES]) - self.preproc.bio_mean) / self.preproc.bio_sd
@@ -1167,6 +1172,7 @@ class DiseaseSimulator:
             rb_cif = {ep: np.zeros(K_part, dtype=np.float64) for ep in CORE_ENDPOINTS}
             rb_dth_cif = np.zeros(K_part, dtype=np.float64)
             inc_sampled = {ep: np.zeros(K_part, dtype=bool) for ep in CORE_ENDPOINTS}
+            inc_step = {ep: np.full(K_part, 99, dtype=np.int8) for ep in CORE_ENDPOINTS}
 
             if store_sample_particles > 0 and s_i == 0:
                 n_sp = min(store_sample_particles, cn)
@@ -1195,11 +1201,12 @@ class DiseaseSimulator:
                     rb_at_risk[ep] = rb_at_risk[ep] * (1.0 - p_dth) * (1.0 - np.clip(p_eps[ep] / np.maximum(1.0 - 0.5 * p_dth, 1e-6), 0.0, 1.0))
 
                     u_ep = rng.random(K_part)
-                    cond_p = np.clip(1.0 - np.exp(-np.log(np.maximum(1.0 - p_eps[ep] / np.maximum(1.0 - 0.5 * p_dth, 1e-6), 1e-8))), 0.0, 1.0)
+                    cond_p = np.clip(p_eps[ep] / np.maximum(1.0 - p_dth, 1e-6), 0.0, 1.0)
                     ev_now = alive & (~died_now) & ar_rep[ep] & (~inc_sampled[ep]) & (u_ep < cond_p)
                     if np.any(ev_now & (~alive | died_now)):
                         post_death_violations += int(np.sum(ev_now & (~alive | died_now)))
                     inc_sampled[ep] |= ev_now
+                    inc_step[ep] = np.where(ev_now, yr_1idx, inc_step[ep])
                     if ep in d_st:
                         d_st[ep] = np.where(ev_now, 1.0, d_st[ep])
 
@@ -1237,6 +1244,9 @@ class DiseaseSimulator:
                         x_obs_masked = np.where(alive_2d[:, :, None], x_obs, np.nan)
                         sample_particles[:, :, t_idx + 1, :] = x_obs_masked[: sample_particles.shape[0]]
                     if compute_bio_summaries:
+                        z_3d = z.reshape(cn, M, 9)
+                        bio_z_particles[s_i:e_i, t_idx] = z_3d[:, :m_es, :].astype(np.float32)
+                        bio_alive_particles[s_i:e_i, t_idx] = alive_2d[:, :m_es]
                         mu_k, sd_k, q025_k, q50_k, q975_k = fast_alive_moments_and_quantiles(x_obs, alive_2d)
                         bio_mean[s_i:e_i, t_idx] = mu_k
                         bio_sd[s_i:e_i, t_idx] = sd_k
@@ -1245,9 +1255,13 @@ class DiseaseSimulator:
                         bio_q975[s_i:e_i, t_idx] = q975_k
 
             inc_mat = np.stack([inc_sampled[ep].reshape(cn, M) for ep in CORE_ENDPOINTS], axis=-1).astype(np.float64)
+            step_mat = np.stack([inc_step[ep].reshape(cn, M) for ep in CORE_ENDPOINTS], axis=-1)
             n_inc = np.sum(inc_mat, axis=-1)
             cooccur_ge2[s_i:e_i] = np.mean(n_inc >= 2.0, axis=1)
             pair_mat_sum += np.einsum("nmi,nmj->ij", inc_mat, inc_mat) / float(M)
+            both_occ = (step_mat[:, :, :, None] <= H) & (step_mat[:, :, None, :] <= H)
+            order_lt_sum += np.sum(both_occ & (step_mat[:, :, :, None] < step_mat[:, :, None, :]), axis=(0, 1)) / float(M)
+            order_eq_sum += np.sum(both_occ & (step_mat[:, :, :, None] == step_mat[:, :, None, :]), axis=(0, 1)) / float(M)
 
         return {
             "cif_pred": cif_pred,
@@ -1257,8 +1271,12 @@ class DiseaseSimulator:
             "bio_q025": bio_q025,
             "bio_q50": bio_q50,
             "bio_q975": bio_q975,
+            "bio_z_particles": bio_z_particles,
+            "bio_alive_particles": bio_alive_particles,
             "cooccur_ge2_5y": cooccur_ge2,
             "pairwise_cooccur_5y": (pair_mat_sum / max(N, 1)).tolist(),
+            "order_precedence_lt_5y": (order_lt_sum / max(N, 1)).tolist(),
+            "order_precedence_eq_5y": (order_eq_sum / max(N, 1)).tolist(),
             "sample_particles": sample_particles,
             "post_death_violations": post_death_violations,
         }
